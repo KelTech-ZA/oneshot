@@ -32,6 +32,10 @@ const DRAFT_RATE = 15;
 
 export default function Invoices() {
   const [rows, setRows] = useState([]);
+  // Finding an invoice by number, by client, or by their PO. Over the rows
+  // already loaded: it answers while you type, and the list is one
+  // workspace's invoices rather than the whole world.
+  const [find, setFind] = useState("");
   const [clients, setClients] = useState([]);
   const [jobs, setJobs] = useState([]);
   const [busy, setBusy] = useState(false);
@@ -224,6 +228,13 @@ export default function Invoices() {
 
   const unattached = rows.filter((r) => !r.job_id && r.status !== "void");
 
+  // Everything a person remembers an invoice by. "void" and "paid" included,
+  // because "show me the voids" is a real question.
+  const needle = find.trim().toLowerCase();
+  const shown = !needle ? rows : rows.filter((r) => [
+    r.number, r.bill_to_name, r.their_reference, r.status, r.state, r.job_ref, r.invoice_date,
+  ].some((v) => String(v ?? "").toLowerCase().includes(needle)));
+
   return (
     <div className="page">
       <h1>Invoices</h1>
@@ -412,8 +423,27 @@ export default function Invoices() {
       )}
 
       <h2>All invoices</h2>
+
+      <div className="row" style={{ gap: 10, alignItems: "center", margin: "6px 0 10px" }}>
+        <input value={find} onChange={(e) => setFind(e.target.value)}
+          placeholder="Find an invoice — number, client, their reference"
+          aria-label="Find an invoice" style={{ marginBottom: 0, flex: 1 }} />
+        {find && (
+          <button className="btn btn-ghost" style={{ width: "auto", minHeight: 38, padding: "0 12px", marginTop: 0 }}
+            onClick={() => setFind("")}>Clear</button>
+        )}
+      </div>
+      {find && (
+        <div className="muted" style={{ fontSize: 13, marginBottom: 8 }}>
+          {shown.length} of {rows.length}
+        </div>
+      )}
+
       {rows.length === 0 && <div className="empty">Nothing invoiced yet.</div>}
-      {rows.map((r) => (
+      {rows.length > 0 && shown.length === 0 && (
+        <div className="empty">Nothing matched "{find}".</div>
+      )}
+      {shown.map((r) => (
         <div className="card" key={r.id}>
           <div className="row">
             <span className="ref">{r.number}</span>

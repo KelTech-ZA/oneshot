@@ -36,6 +36,11 @@ const DRAFT_RATE = 15;
 export default function Quotes() {
   const { profile } = useContext(Ctx);
   const [rows, setRows] = useState([]);
+  // Finding a quote by number or by who it is for. Over the rows already
+  // loaded rather than a round trip: the list is a workspace's quotes, not
+  // the whole world, and a filter that answers while you type beats one that
+  // is correct 300ms later.
+  const [find, setFind] = useState("");
   const [clients, setClients] = useState([]);
   const [jobTypes, setJobTypes] = useState([]);
   const [issuer, setIssuer] = useState(null);
@@ -247,6 +252,12 @@ export default function Quotes() {
   const stamp = (q) =>
     q.status === "declined" ? "bad" : q.status === "accepted" ? "done" : q.status === "sent" ? "live" : "";
 
+  // Everything a person remembers a quote by.
+  const needle = find.trim().toLowerCase();
+  const shown = !needle ? rows : rows.filter((q) => [
+    q.number, q.bill_to_name, q.their_reference, q.status, q.job_ref, q.quote_date,
+  ].some((v) => String(v ?? "").toLowerCase().includes(needle)));
+
   return (
     <div className="page">
       <h1>Quotes</h1>
@@ -355,9 +366,27 @@ export default function Quotes() {
         </div>
       )}
 
-      {rows.length === 0 && <div className="empty">No quotes yet.</div>}
+      <div className="row" style={{ gap: 10, alignItems: "center", margin: "6px 0 10px" }}>
+        <input value={find} onChange={(e) => setFind(e.target.value)}
+          placeholder="Find a quote — number, client, their reference"
+          aria-label="Find a quote" style={{ marginBottom: 0, flex: 1 }} />
+        {find && (
+          <button className="btn btn-ghost" style={{ width: "auto", minHeight: 38, padding: "0 12px", marginTop: 0 }}
+            onClick={() => setFind("")}>Clear</button>
+        )}
+      </div>
+      {find && (
+        <div className="muted" style={{ fontSize: 13, marginBottom: 8 }}>
+          {shown.length} of {rows.length}
+        </div>
+      )}
 
-      {rows.map((q) => (
+      {rows.length === 0 && <div className="empty">No quotes yet.</div>}
+      {rows.length > 0 && shown.length === 0 && (
+        <div className="empty">Nothing matched "{find}".</div>
+      )}
+
+      {shown.map((q) => (
         <div className="card" key={q.id}>
           <div className="row">
             <span className="ref">{q.number}</span>

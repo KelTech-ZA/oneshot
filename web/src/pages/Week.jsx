@@ -212,6 +212,17 @@ export default function Week({ office = false }) {
   const [notices, setNotices] = useState({ list: [], dismiss: () => {}, dismissAll: () => {} });
   const [busyDays, setBusyDays] = useState(new Set());   // days with work, for the month
   const [busy, setBusy] = useState(false);               // a job action is in flight
+
+  // Finding a job from the calendar.
+  //
+  // This box used to live on the old Office page, which ops no longer land
+  // on - so a search that still worked perfectly well had effectively
+  // disappeared. It belongs on the screen people are looking at, and the
+  // panel is already where the week puts a list.
+  const [find, setFind] = useState("");
+  const [found, setFound] = useState(null);
+  const [finding, setFinding] = useState(false);
+  const findSeq = useRef(0);
   const [ink, tint] = wsColour(profile.tenant_id);
 
   // Customers pinned to the filter list by hand. The list offers whoever has
@@ -278,6 +289,32 @@ export default function Week({ office = false }) {
     setBad(keepUndismissed(noted, (m) => (isRepeat(m) ? `rep-${m.id}` : `msg-${m.id}`)));
   };
   useEffect(() => { loadBad(); }, [office]);
+
+  // search_jobs looks across the number, the client's reference, who sent it,
+  // who received it, the places and the items, and says which of those
+  // matched. Typing outruns the round trip, so only the newest answer lands.
+  useEffect(() => {
+    const term = find.trim();
+    if (term.length < 2) { setFound(null); setFinding(false); return; }
+    const mine = ++findSeq.current;
+    setFinding(true);
+    const t = setTimeout(async () => {
+      const { data, error } = await supabase.rpc("search_jobs", { q: term });
+      if (mine !== findSeq.current) return;
+      setFinding(false);
+      if (error) { setNote("Search failed: " + error.message); setFound([]); return; }
+      setFound(data ?? []);
+    }, 220);
+    return () => clearTimeout(t);
+  }, [find]);
+
+  const openFound = (row) => {
+    // If it is in the week on screen, show it there - keeping your place is
+    // the whole point of searching from the calendar. Otherwise go to it.
+    const here = (jobs ?? []).find((j) => j.id === row.id);
+    if (here) { setFlag(null); openPeek(here); return; }
+    nav(`/job/${row.id}`);
+  };
 
   // The notice stack lives in the shell; this is where it gets shown.
   useEffect(() => subscribeNotices(setNotices), []);
@@ -466,6 +503,8 @@ export default function Week({ office = false }) {
     const onKey = (e) => {
       if (/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName ?? "")) return;
       if (e.key === "Escape") { setPeek(null); setFlag(null); return; }
+      // The key every list on the web uses for this.
+      if (e.key === "/") { e.preventDefault(); setPeek(null); setFlag("find"); return; }
       if (lift.current) return;
       if (e.key === "ArrowLeft") setAnchor((a) => addDays(a, -span));
       if (e.key === "ArrowRight") setAnchor((a) => addDays(a, span));
@@ -658,6 +697,11 @@ export default function Week({ office = false }) {
           <Flag kind="open" n={counts.open} />
           <Flag kind="new" n={counts.new} />
           {office && isOps && <Flag kind="errors" n={bad.length} />}
+          <button className={`wk-flag${flag === "find" ? " on" : ""}`}
+            aria-expanded={flag === "find"}
+            onClick={() => { setPeek(null); setFlag(flag === "find" ? null : "find"); }}>
+            ⌕ FIND
+          </button>
         </div>
       </div>
 
@@ -919,6 +963,46 @@ export default function Week({ office = false }) {
       {ghost && <div className="wk-ghost" style={{ left: ghost.x, top: ghost.y }}>{ghost.text}</div>}
 
       {(peek || flag) && <div className="wk-scrim" onClick={() => { setPeek(null); setFlag(null); }} />}
+
+      {flag === "find" && (
+        <aside className="wk-panel" role="dialog" aria-label="find a job">
+          <header>
+            <h3>FIND</h3>
+            <button className="x" onClick={() => setFlag(null)}>ESC ✕</button>
+          </header>
+          <div className="inner">
+            {/* The last search is still here when you come back, which is
+                usually what you want - but typing should replace it rather
+                than run onto the end of it. */}
+            <input autoFocus value={find} onChange={(e) => setFind(e.target.value)}
+              onFocus={(e) => e.target.select()}
+              placeholder="Job number, reference, a name, a place, an item…"
+              aria-label="Search jobs" style={{ marginBottom: 0 }} />
+            <p className="wk-note">
+              {find.trim().length < 2 ? "Two letters to start."
+                : finding ? "Searching…"
+                : found === null ? ""
+                : found.length ? `${found.length} job${found.length === 1 ? "" : "s"}`
+                : "Nothing matched. Try a surname, a street, or part of a job number."}
+            </p>
+
+            <div className="wk-plist">
+              {(found ?? []).map((r) => (
+                <button key={r.id} className={`wk-pitem s-${r.last_event_alert ? "open" : "scheduled"}`}
+                  onClick={() => openFound(r)}>
+                  <span className="when">{r.scheduled_date ? prettyDate(r.scheduled_date) : "no date"}</span>
+                  <span className="body">
+                    <span className="n">{r.ref}</span>
+                    {/* Why it surfaced. A column of references is unreadable;
+                        "sender: Wendy Fisher" is what makes it scannable. */}
+                    <span className="c">{r.matched_on}: {r.matched_value}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </aside>
+      )}
 
       {flag === "errors" && (
         <aside className="wk-panel" role="dialog" aria-label="intake problems">
