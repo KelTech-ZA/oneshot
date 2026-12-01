@@ -4,6 +4,7 @@ import { supabase } from "../lib/supabase";
 import { useRefreshOnReturn } from "../lib/refresh";
 import { Ctx } from "../main";
 import JobList from "./JobList";
+import JobSearch from "./JobSearch";
 
 const STAMP = {
   pending_confirmation: ["pending", "PENDING"], confirmed: ["pending", "CONFIRMED"],
@@ -50,6 +51,13 @@ export default function Today() {
   return (
     <div className="page">
       <h1>Today</h1>
+
+      {/* The same search the Office page has, on the screen crew actually
+          land on. It was only ever one box, in one place, and the place was
+          one most people never opened. It costs nothing here: it draws a
+          field and queries nothing until there are two letters in it. */}
+      <JobSearch />
+
       {/* canDelete, because the calendar lives inside JobList and this is the
           page people actually land on. Without it the calendar is here but
           the delete it sits above is not, which reads as the button being
@@ -58,7 +66,7 @@ export default function Today() {
       <JobList jobs={jobs} canDelete />
       {profile.role === "ops" && (
         <Link to="/dashboard" className="btn btn-ghost" style={{ marginTop: 16, textDecoration: "none" }}>
-          Office view: pending &amp; all jobs
+          Office — the week, with pending and errors
         </Link>
       )}
     </div>
