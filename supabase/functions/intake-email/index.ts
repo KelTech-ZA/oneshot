@@ -165,7 +165,9 @@ Deno.serve(async (req) => {
   // intake address on the same email.
   // Also the platform's own sending address, which collects auto-replies
   // (out-of-office, bounces) that ignore Reply-To.
-  const crateReply = /^(q-[a-f0-9]{24}|crate-requests)@/i;
+  // KEL (kel-agent.netlify.app) shares this account too: requests to kel@ and
+  // replies to a KEL quote's own address kel-<24 hex>@ are read by KEL's webhook.
+  const crateReply = /^(q-[a-f0-9]{24}|crate-requests|kel|kel-[a-f0-9]{24})@/i;
   const addressed = [...toList, ...cc]
     .map((a) => a.match(/[^\s<>,;]+@[^\s<>,;]+/)?.[0]?.toLowerCase())
     .filter(Boolean) as string[];
@@ -174,7 +176,7 @@ Deno.serve(async (req) => {
       .eq("channel", "email").eq("active", true).not("address", "is", null);
     const intake = (ours ?? []).map((r) => String(r.address).trim().toLowerCase());
     if (!addressed.some((a) => intake.includes(a))) {
-      console.log(`intake-email: skipped crate quote reply ${emailId} (handled by Crate Costing)`);
+      console.log(`intake-email: skipped ${emailId} (handled by Crate Costing or KEL)`);
       return new Response("ok");
     }
   }
