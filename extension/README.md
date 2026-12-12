@@ -18,7 +18,7 @@ The strip appears at the bottom. Sign in once with your OneShot account.
 
 | | Outlook Web | WhatsApp Web |
 |---|---|---|
-| Scans on a cycle | yes, last 30, every 3h | **no** |
+| Scans on a cycle | yes, last 30, every hour | **no** |
 | Suggestions list | yes | **no** |
 | Create from what is open | yes, the reading pane | yes, the conversation |
 | Creates without a click | never | never |
@@ -62,13 +62,29 @@ be read"), so a half-read chat never produces a confident-looking card.
 
 ## What it does
 
-- **Scans on load**, then every **3 hours**. Reloading or reopening the page
+- **Scans on load**, then every **hour**. Reloading or reopening the page
   restarts that clock, because the timer lives in the page, not in a worker.
 - **Nothing is created without two deliberate clicks.** "Make job" only reads
   and proposes. A second click on "Create in OneShot" is the only thing that
   writes anything.
-- **Later** puts a thread aside until you reload or the next 3-hour look.
-  **Not this one** is remembered for good.
+- **Later** parks a thread until a date (a reminder). **Not this one** is
+  remembered for good, on every machine.
+
+## Remembered flags (sql/75)
+
+Every thread that clears the gate is kept once in OneShot (`mail_flags`) with
+where it stands: **new**, **to review**, **later**, **handled** or
+**dismissed**. The strip offers only the new ones: "2 new · 3 to review".
+
+- Left alone for an hour, a new flag moves to **to review** and is not offered
+  again on every look. That is what made thirty look like work when two were.
+- Once a day (after 12:00) the strip asks about the pile: **Review now**,
+  **Dismiss all**, or **Leave them** until tomorrow. **Review N** on the bar
+  opens it any time. Nothing falls off without somebody deciding.
+- A job made from the thread (here, or by forwarding it to intake) marks it
+  **handled** with the job ref; a quote marks it handled with the quote number.
+- KEL reads the same list (`flags_list`) for its morning brief and its hourly
+  checks, and marks a flag handled when it acts on one, on your yes.
 
 ## What it can see
 

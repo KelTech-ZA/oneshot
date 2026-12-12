@@ -17,7 +17,9 @@
   const FUNCTIONS = SUPABASE_URL + "/functions/v1";
   const APP = "https://1oneshot.netlify.app";
   const ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im50Y3Z3b3N5cGNud2VkeGVmd2NyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQ3MzI0ODEsImV4cCI6MjEwMDMwODQ4MX0.rFgFqxMpN6DaE3H74Pw74nTBUuNLdHUHECkyfKZ_Dz4";
-  const CYCLE_MS = 3 * 60 * 60 * 1000;
+  // Hourly, matching KEL's working-day checks. The look itself costs nothing:
+  // the gate scores in the page and calls no model.
+  const CYCLE_MS = 60 * 60 * 1000;
   const HOW_MANY = 30;
 
   // Two surfaces, one strip. Mail is scanned on a cycle and offers
@@ -48,7 +50,14 @@
   const signals = window.OneShotGate.signals;
 
   let messages = [];        // newest first, from the reader
-  let flagged = [];         // those that clear the gate and aren't settled
+  let flagged = [];         // those that clear the gate, aren't settled, and are NEW
+  let reviewPile = [];      // cleared the gate earlier and nobody acted: waiting for review
+  let reviewing = false;    // the panel is showing the review pile instead of the new ones
+  // conversation -> { state, ref }: where the server says each flagged thread
+  // stands (sql/75). The strip used to work this out from nothing on every
+  // look, which is why a thread nobody acted on came back as "new" for ever.
+  let flagState = {};
+  let reviewPromptDay = "";  // the day the "you didn't get to these" prompt last asked
   let openPanel = false;
   // The mail they asked to be shown in the list. While this is set the panel
   // gets out of the way, because "show me this one" means they want to LOOK at
@@ -116,12 +125,13 @@
       if (dead) return;
       try {
         const d = await chrome.storage.local.get(
-          ["session", "decisions", "clientDomains", "jobTypes", "panelH"]);
+          ["session", "decisions", "clientDomains", "jobTypes", "panelH", "reviewPromptDay"]);
         session = d.session || null;
         decisions = d.decisions || {};
         clientDomains = d.clientDomains || [];
         jobTypes = d.jobTypes || [];
         panelH = Number(d.panelH) || null;
+        reviewPromptDay = d.reviewPromptDay || "";
       } catch { died(); }
     },
     save(patch) {
@@ -342,6 +352,13 @@
   const quoteBtn = el("button", { id: "oneshot-quote", textContent: "Create quote" });
   const invBtn = el("button", { id: "oneshot-inv", textContent: "Create invoice" });
   const btn = el("button", { id: "oneshot-jobs", textContent: "Show jobs" });
+  // The pile flagged earlier and left alone (sql/75). Hidden when empty.
+  const reviewBtn = el("button", { id: "oneshot-review", className: "ghost", textContent: "Review" });
+  reviewBtn.hidden = true;
+  reviewBtn.onclick = () => {
+    reviewPromptDay = dateVal(new Date()); store.save({ reviewPromptDay });
+    reviewing = !(reviewing && openPanel); openPanel = true; onlyId = null; render();
+  };
   // Shown INSTEAD of the usual bar contents while one mail is being looked at.
   const showingLbl = el("span", { id: "oneshot-showing" });
   const showMake = el("button", { className: "primary", textContent: "Make job" });
@@ -403,6 +420,7 @@
     // is would put them right back where they started. The "x" is how you say
     // you are done with it.
     openPanel = !openPanel;
+    reviewing = false;
     if (!openPanel) { justDone.clear(); proposals.clear(); manual = null; amend = null; scan(); }
     render();
   };
@@ -774,14 +792,76 @@
     } catch { /* leave it as it was */ } finally { askingSeen = false; }
   }
 
+  // -------------------------------------------------------------------------
+  // Remembering what was flagged (sql/75)
+  // -------------------------------------------------------------------------
+  // Every thread that clears the gate is kept once, server side, with where it
+  // stands: new, to_review, later, handled, dismissed. The strip offers only
+  // the new ones; anything left alone for an hour waits in the review pile
+  // instead of being offered again on every look. KEL reads the same list.
+  async function rpc(fn, args) {
+    if (!session) return null;
+    try {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+        method: "POST",
+        headers: { apikey: ANON, authorization: `Bearer ${session.access_token}`, "content-type": "application/json" },
+        body: JSON.stringify(args),
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (res.status === 401) { session = null; store.save({ session: null }); return null; }
+      if (!res.ok) { console.warn(`OneShot: ${fn} answered ${res.status}`); return null; }
+      return await res.json();
+    } catch (e) { console.warn(`OneShot: ${fn} failed -`, e && e.message); return null; }
+  }
+
+  const isoOrNull = (v) => { const t = Date.parse(v || ""); return Number.isFinite(t) ? new Date(t).toISOString() : null; };
+
+  let syncing = false;
+  async function syncFlags(passing) {
+    if (!session || syncing || !passing.length) return;
+    syncing = true;
+    try {
+      const rows = await rpc("flags_sync", { p_items: passing.slice(0, 100).map(({ m, g }) => ({
+        external_id: keyOf(m), channel: "email",
+        subject: m.subject || null, sender: m.from || m.fromName || null,
+        received_at: isoOrNull(m.received),
+        preview: String(m.body || "").slice(0, 8000), full_body: !!m.hasFullBody,
+        score: g.score, why: g.why.slice(0, 6),
+      })) });
+      if (!Array.isArray(rows)) return;
+      const next = { ...flagState };
+      for (const r of rows) next[r.external_id] = { state: r.state, ref: r.handled_ref || null };
+      if (JSON.stringify(next) !== JSON.stringify(flagState)) { flagState = next; sift(); }
+    } finally { syncing = false; }
+  }
+
+  // A person deciding: dismissed, new (review now), handled. Optimistic: the
+  // strip moves at once, and the server is told.
+  function setFlags(keys, state, ref) {
+    const ids = keys.filter(Boolean);
+    if (!ids.length) return;
+    for (const k of ids) flagState[k] = { state, ref: ref || (flagState[k] && flagState[k].ref) || null };
+    rpc("flags_set", { p_ids: ids, p_state: state, p_ref: ref || null, p_by: "strip" });
+  }
+
   // Work out what to offer, and redraw. Separate from scan() so that an answer
   // arriving from the server can be put through the filter without triggering
   // another round of asking.
   function sift() {
     const recent = messages.slice(0, HOW_MANY).map(resolve);
-    flagged = recent
+    const passing = recent
       .map(m => ({ m, g: gate(m, { clientDomains, ownDomains: [], sensitivity: 0 }) }))
-      .filter(x => x.g.pass && !laterThisLoad.has(keyOf(x.m))
+      .filter(x => x.g.pass);
+    lastPassing = passing;
+    const stateOf = (x) => (flagState[keyOf(x.m)] || {}).state || "new";
+    const open = (x) => !laterThisLoad.has(keyOf(x.m))
+      && decisions[keyOf(x.m)] !== "no" && decisions[keyOf(x.m)] !== "done"
+      && !serverDone[keyOf(x.m)] && !parkedThreads[keyOf(x.m)];
+    reviewPile = passing.filter(x => stateOf(x) === "to_review" && open(x) && !justDone.has(keyOf(x.m)))
+      .sort((a, b) => b.g.score - a.g.score);
+    flagged = passing
+      .filter(x => (stateOf(x) === "new" || laterAsk.has(keyOf(x.m)) || justDone.has(keyOf(x.m)))
+                && !laterThisLoad.has(keyOf(x.m))
                 // A thread with the Later question open stays on screen, or
                 // the question disappears as it is being answered.
                 && (laterAsk.has(keyOf(x.m))
@@ -791,9 +871,11 @@
                         // Parked until Thursday: not undealt-with, just not now.
                         && !parkedThreads[keyOf(x.m)])))
       .sort((a, b) => b.g.score - a.g.score);
+    if (!reviewPile.length) reviewing = false;
     refresh();
     return recent;
   }
+  let lastPassing = [];
 
   function scan() {
     lastScan = Date.now();
@@ -801,6 +883,7 @@
     // thread hidden by a local decision still wants its server answer, so the
     // two cannot drift apart.
     askSeen(sift());
+    syncFlags(lastPassing);
   }
 
   // -------------------------------------------------------------------------
@@ -837,14 +920,17 @@
 
   function updateBar() {
     if (CHAT) return;
-    const n = flagged.length;
+    const n = flagged.filter(x => !justDone.has(keyOf(x.m))).length, r = reviewPile.length;
     dot.className = messages.length ? (n ? "hot" : "live") : "";
     status.textContent = !messages.length
       ? "OneShot - waiting for Outlook to load your mail..."
-      : n
-        ? `${n} of the last ${Math.min(messages.length, HOW_MANY)} look like they need a job`
+      : n || r
+        ? [n ? `${n} new` : "", r ? `${r} to review` : ""].filter(Boolean).join(" · ")
+          + ` in the last ${Math.min(messages.length, HOW_MANY)}`
         : `Nothing in the last ${Math.min(messages.length, HOW_MANY)} needs a job`;
-    btn.textContent = n ? `Show ${n}` : "Show jobs";
+    btn.textContent = n ? `Show ${n} new` : "Show jobs";
+    reviewBtn.textContent = `Review ${r}`;
+    reviewBtn.hidden = !r;
     markIntent();
 
     // While one mail is being looked at, the bar is about that mail. Anything
@@ -856,7 +942,7 @@
                         document.createTextNode(showing.subject));
       bar.append(dot, showingLbl, showDone, showBack, showMake);
     } else {
-      bar.append(dot, status, mkBtn, amBtn, quoteBtn, invBtn, btn);
+      bar.append(dot, status, mkBtn, amBtn, quoteBtn, invBtn, btn, reviewBtn);
     }
   }
 
@@ -879,10 +965,16 @@
     if (!session) { panel.append(authRow()); return; }
     if (amend) panel.append(amendRow());
     if (manual) panel.append(manualRow());
+    if (reviewing && !manual && !amend) {
+      panel.append(reviewHead());
+      for (const { m, g } of reviewPile) panel.append(row(m, g));
+      return;
+    }
+    if (!manual && !amend && reviewDue()) panel.append(reviewPrompt());
     if (!flagged.length && !manual && !amend) {
       panel.append(el("div", { className: "oneshot-empty",
         textContent: messages.length
-          ? "Nothing here needs a job. Next look in 3 hours, or reload to look now."
+          ? (reviewPile.length ? `Nothing new. ${reviewPile.length} from earlier still to review.` : "Nothing here needs a job.") + " Next look in an hour, or reload to look now."
           : "Open your inbox list so Outlook loads your mail, then reload." }));
       return;
     }
@@ -897,6 +989,47 @@
     for (const { m, g } of list) panel.append(row(m, g));
   }
 
+
+  // -------------------------------------------------------------------------
+  // The review pile
+  // -------------------------------------------------------------------------
+  // Flagged a while ago, nobody acted. Not offered again on every look - that
+  // is what made thirty look like work when two were. Once a day the strip asks
+  // about them; nothing falls off without somebody deciding.
+  const today = () => dateVal(new Date());
+  function reviewDue() {
+    return reviewPile.length > 0 && reviewPromptDay !== today() && new Date().getHours() >= 12;
+  }
+  function reviewPrompt() {
+    const n = reviewPile.length;
+    const now = el("button", { className: "primary", textContent: "Review now" });
+    const all = el("button", { className: "ghost", textContent: "Dismiss all" });
+    const leave = el("button", { className: "ghost", textContent: "Leave them" });
+    const asked = () => { reviewPromptDay = today(); store.save({ reviewPromptDay }); };
+    now.onclick = () => { asked(); reviewing = true; render(); };
+    all.onclick = () => { asked(); setFlags(reviewPile.map(x => keyOf(x.m)), "dismissed"); sift(); };
+    leave.onclick = () => { asked(); render(); };
+    return el("div", { className: "oneshot-row oneshot-review" }, [
+      el("div", { className: "oneshot-main" }, [
+        el("div", { className: "oneshot-subj", textContent: `You didn't get to ${n} flagged mail${n === 1 ? "" : "s"} from earlier` }),
+        el("div", { className: "oneshot-meta", textContent: "They are not offered again on every look. Review them, dismiss them, or leave them for tomorrow." }),
+      ]),
+      el("div", { className: "oneshot-acts" }, [now, all, leave]),
+    ]);
+  }
+  function reviewHead() {
+    const back = el("button", { className: "ghost", textContent: "Back to new" });
+    const all = el("button", { className: "ghost", textContent: "Dismiss all" });
+    back.onclick = () => { reviewing = false; render(); };
+    all.onclick = () => { setFlags(reviewPile.map(x => keyOf(x.m)), "dismissed"); reviewing = false; sift(); };
+    return el("div", { className: "oneshot-row oneshot-review" }, [
+      el("div", { className: "oneshot-main" }, [
+        el("div", { className: "oneshot-subj", textContent: `${reviewPile.length} flagged earlier, not acted on` }),
+        el("div", { className: "oneshot-meta", textContent: "Review one, Not this one, or Later - or dismiss the lot." }),
+      ]),
+      el("div", { className: "oneshot-acts" }, [back, all]),
+    ]);
+  }
 
   // "Nothing job-shaped" is a dead end. When the parser cannot build a job but
   // the text is full of freight language - a stack date, a vessel, a cut-off -
@@ -1346,6 +1479,7 @@
       // Same shape the create path leaves behind, so the panel renders it
       // without knowing which of the two made it.
       const n = (out.quote.lines || []).length;
+      const quotedKey = keyOf(manual && manual.msg);
       manual = { done: {
         subject: `Quote ${out.quote.number}`,
         text: `${out.quote.number} - ${n} line${n === 1 ? "" : "s"}, `
@@ -1355,7 +1489,10 @@
       } };
       // The thread is NOT marked done. A quote is an offer, and the work it
       // offers has not been taken on - so the thread is still something
-      // somebody has to come back to.
+      // somebody has to come back to. But it HAS been acted on: its flag says
+      // which quote, so it stops being offered as new work (sql/75). Accepting
+      // the quote is what turns it into a job.
+      if (quotedKey && flagState[quotedKey]) setFlags([quotedKey], "handled", `Quote ${out.quote.number}`);
       intent = "job";
       scan();
     }
@@ -1401,6 +1538,7 @@
         decisions[key] = "done";
         store.save({ decisions });
         justDone.set(key, { text: done.reply || "Created.", ref: (done.refs || [])[0] || null });
+        if (flagState[key]) setFlags([key], "handled", (done.refs || [])[0] || "job");
         // The card may have been opened FROM a row, which left a parsed
         // proposal behind. Leaving it there would offer the same thread for
         // review again, with a reading of a mail that has already become a
@@ -1820,7 +1958,9 @@
     };
     not.onclick   = () => {
       proposals.delete(keyOf(m));
-      decisions[keyOf(m)] = "no"; store.save({ decisions }); scan();
+      decisions[keyOf(m)] = "no"; store.save({ decisions });
+      setFlags([keyOf(m)], "dismissed");
+      sift();
     };
     // "Later" now means something.
     //
