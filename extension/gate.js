@@ -37,6 +37,7 @@ const DATE_RE = new RegExp(
   "|(" + DAYS + ")" +                                        // Thursday
   "|today|tomorrow|next week|this week" +
   ")\\b", "i");
+const QUOTE_RE = /\bquot(e|es|ed|ation|ations)\b/i;
 const DIMS_RE = /\d+(\.\d+)?\s*[x×]\s*\d+(\.\d+)?/i;
 
 // Sea and air freight, split by how much the word can mean something else.
@@ -138,7 +139,12 @@ function gate(thread, opts = {}) {
   else if (strongBody.length) { score += 3; why.push(`freight terms (${strongBody.slice(0, 2).join(", ")})`); }
   else if (weakBody.length >= 2) { score += 2; why.push(`freight terms (${weakBody.slice(0, 2).join(", ")})`); }
 
-if (DATE_RE.test(subjectLower)) { score += 2; why.push("subject names a day or date"); }
+// A quote request is work too: the person decides what becomes of it, but it
+  // must reach them. "Urgent Fedex quote please" scored 2 without this.
+  if (QUOTE_RE.test(subjectLower)) { score += 4; why.push("subject asks about a quote"); }
+  else if (QUOTE_RE.test(hay)) { score += 1; why.push("mentions a quote"); }
+
+  if (DATE_RE.test(subjectLower)) { score += 2; why.push("subject names a day or date"); }
   else if (DATE_RE.test(hay)) { score += 1; why.push("has a date"); }
   if (ADDRESS_RE.test(hay)) { score += 1; why.push("has an address"); }
 
