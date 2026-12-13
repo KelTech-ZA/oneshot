@@ -7,6 +7,8 @@ const WORK_WORDS = [
   "consignment", "shipment", "ship", "storage", "store", "transport",
   "move", "freight", "dispatch", "courier", "pickup", "pick up",
   "condition report", "artwork", "artworks", "fabricat",
+  // What the work is, in the words people use for it. "WITW/Pati Ruga sculpture" (crate it, with sizes) scored 3.
+  "sculpture", "painting",
   // A week's work often arrives under a subject that names none of the above.
   // "RE: Friday schedule" was the real 16-job email, and without these it
   // scored 2 and would have been skipped - the exact case this exists for.
